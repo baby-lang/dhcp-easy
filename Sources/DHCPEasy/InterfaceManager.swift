@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import SystemConfiguration
+import DHCPEasyCore
 
 // MARK: - Network Interface Discovery & Configuration
 class InterfaceManager {

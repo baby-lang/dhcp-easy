@@ -1,17 +1,17 @@
 import Foundation
 
-class LeaseStore {
+public class LeaseStore {
     private var leases: [String: Lease] = [:] // MAC → Lease
     private var availableIPs: [String] = []
     private var usedIPs: Set<String> = []
     private var lastIPForMAC: [String: String] = [:] // remember IP across leases
     private let lock = NSLock()
 
-    init(poolStart: String, poolEnd: String) {
+    public init(poolStart: String, poolEnd: String) {
         availableIPs = Self.generateIPRange(from: poolStart, to: poolEnd)
     }
 
-    func loadPersistedLeases(from url: URL) {
+    public func loadPersistedLeases(from url: URL) {
         lock.lock()
         defer { lock.unlock() }
 
@@ -27,13 +27,11 @@ class LeaseStore {
                 usedIPs.insert(lease.ipAddress)
             }
         }
-        availableIPs = Array(pool.subtracting(usedIPs)).sorted()
+        availableIPs = Self.sortedIPs(pool.subtracting(usedIPs))
     }
 
-    func savePersistedLeases(to url: URL) {
+    public func savePersistedLeases(to url: URL) {
         lock.lock()
-        // Save all leases (including recently expired) so MAC→IP mappings persist
-        // across daemon restarts. the load side filters by isExpired.
         let snapshot = Array(leases.values)
         lock.unlock()
 
@@ -49,7 +47,7 @@ class LeaseStore {
         }
     }
 
-    func updatePool(start: String, end: String) {
+    public func updatePool(start: String, end: String) {
         lock.lock()
         defer { lock.unlock() }
         let newPool = Set(Self.generateIPRange(from: start, to: end))
@@ -60,10 +58,10 @@ class LeaseStore {
                 usedIPs.remove(lease.ipAddress)
             }
         }
-        availableIPs = Array(newPool.subtracting(usedIPs)).sorted()
+        availableIPs = Self.sortedIPs(newPool.subtracting(usedIPs))
     }
 
-    func allocateIP(for mac: String, hostname: String, leaseTime: Int) -> String? {
+    public func allocateIP(for mac: String, hostname: String, leaseTime: Int) -> String? {
         lock.lock()
         defer { lock.unlock() }
 
@@ -79,7 +77,7 @@ class LeaseStore {
         }
 
         // Free expired IPs before allocating
-        freeExpiredIPs()
+        freeExpiredIPsLocked()
 
         // Prefer the same IP this client had last time (plug/unplug persistence)
         if let preferred = lastIPForMAC[mac], availableIPs.contains(preferred),
@@ -111,57 +109,65 @@ class LeaseStore {
         return ip
     }
 
-    func releaseIP(for mac: String) {
+    public func releaseIP(for mac: String) {
         lock.lock()
         defer { lock.unlock() }
         guard let lease = leases.removeValue(forKey: mac) else { return }
         usedIPs.remove(lease.ipAddress)
         availableIPs.append(lease.ipAddress)
-        availableIPs.sort()
+        availableIPs = Self.sortedIPs(availableIPs)
     }
 
-    func getLease(for mac: String) -> Lease? {
+    public func getLease(for mac: String) -> Lease? {
         lock.lock()
         defer { lock.unlock() }
         return leases[mac]
     }
 
-    func getAllLeases() -> [Lease] {
+    public func getAllLeases() -> [Lease] {
         lock.lock()
         defer { lock.unlock() }
-        return Array(leases.values).sorted { $0.ipAddress < $1.ipAddress }
+        return Array(leases.values).sorted {
+            (IPv4.parse($0.ipAddress) ?? 0) < (IPv4.parse($1.ipAddress) ?? 0)
+        }
     }
 
-    func getExpiredLeases() -> [Lease] {
+    public func getExpiredLeases() -> [Lease] {
         lock.lock()
         defer { lock.unlock() }
         return leases.values.filter { $0.isExpired }
     }
 
-    func freeExpiredIPs() {
+    public func freeExpiredIPs() {
+        lock.lock()
+        defer { lock.unlock() }
+        freeExpiredIPsLocked()
+    }
+
+    private func freeExpiredIPsLocked() {
         let expired = leases.filter { $0.value.isExpired }
         for (mac, lease) in expired {
             leases.removeValue(forKey: mac)
             usedIPs.remove(lease.ipAddress)
             availableIPs.append(lease.ipAddress)
         }
-        availableIPs.sort()
+        availableIPs = Self.sortedIPs(availableIPs)
     }
 
-    var availableCount: Int {
+    public var availableCount: Int {
         lock.lock()
         defer { lock.unlock() }
         return availableIPs.count
     }
 
-    func isIPInPool(_ ip: String) -> Bool {
+    public func isIPInPool(_ ip: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         return Set(availableIPs).union(usedIPs).contains(ip)
     }
 
     /// Try to allocate a specific IP. Returns nil if it's taken by a different client.
-    func allocateSpecificIP(_ ip: String, for mac: String, hostname: String, leaseTime: Int) -> String? {
+    public func allocateSpecificIP(_ ip: String, for mac: String, hostname: String, leaseTime: Int) -> String? {
         lock.lock()
         defer { lock.unlock() }
 
@@ -182,9 +188,10 @@ class LeaseStore {
         }
 
         // Free any expired entry for this IP
+        freeExpiredIPsLocked()
         if let idx = availableIPs.firstIndex(of: ip) {
             availableIPs.remove(at: idx)
-        } else if !usedIPs.contains(ip) {
+        } else {
             // IP is not in our pool at all
             return nil
         }
@@ -193,7 +200,7 @@ class LeaseStore {
         if let old = leases.removeValue(forKey: mac) {
             usedIPs.remove(old.ipAddress)
             availableIPs.append(old.ipAddress)
-            availableIPs.sort()
+            availableIPs = Self.sortedIPs(availableIPs)
         }
 
         usedIPs.insert(ip)
@@ -207,19 +214,13 @@ class LeaseStore {
 
     // MARK: - Helpers
 
+    private static func sortedIPs<S: Sequence>(_ ips: S) -> [String] where S.Element == String {
+        ips.sorted { (IPv4.parse($0) ?? 0) < (IPv4.parse($1) ?? 0) }
+    }
+
     private static func generateIPRange(from start: String, to end: String) -> [String] {
-        guard let s = ipToInt(start), let e = ipToInt(end), s <= e else { return [] }
-        return (s...e).map { intToIP($0) }
-    }
-
-    private static func ipToInt(_ ip: String) -> UInt32? {
-        let parts = ip.split(separator: ".").compactMap { UInt8($0) }
-        guard parts.count == 4 else { return nil }
-        return (UInt32(parts[0]) << 24) | (UInt32(parts[1]) << 16) |
-               (UInt32(parts[2]) << 8) | UInt32(parts[3])
-    }
-
-    private static func intToIP(_ v: UInt32) -> String {
-        "\((v >> 24) & 0xFF).\((v >> 16) & 0xFF).\((v >> 8) & 0xFF).\(v & 0xFF)"
+        // Cap at a /16 worth of hosts so a typo can't allocate millions of strings.
+        guard let s = IPv4.parse(start), let e = IPv4.parse(end), s <= e, e - s < 65536 else { return [] }
+        return (s...e).map { IPv4.format($0) }
     }
 }

@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import AppKit
+import DHCPEasyCore
 
 final class ServerManager: ObservableObject {
     @Published var status: ServerStatus = .stopped
@@ -15,7 +16,7 @@ final class ServerManager: ObservableObject {
     @Published private var interfaceLinkStatuses: [String: (active: Bool, status: String)] = [:]
 
     enum NetworkPreset: String, CaseIterable, Identifiable {
-        case lab = "192.168.10.x"
+        case lab = "1.1.1.x"
         case rack = "192.168.2.x"
         case service = "10.10.10.x"
 
@@ -29,6 +30,10 @@ final class ServerManager: ObservableObject {
     private var isRefreshingInterfaces = false
     private var knownInterfaceNames: Set<String> = []
     private var socketPath = "/tmp/dhcpeasy.sock"
+    private let ipcQueue = DispatchQueue(label: "com.dhcpeasy.ipc")
+
+    /// Per-connection framing state; only touched on `ipcQueue`.
+    private final class FrameState { var buffer = LineBuffer() }
     private let maxLogs = 300
     private let supportDirectory: URL
     private let logExportDirectory: URL
@@ -134,7 +139,7 @@ final class ServerManager: ObservableObject {
         selectedPreset = preset
         switch preset {
         case .lab:
-            config.serverIP = "192.168.10.1"
+            config.serverIP = "1.1.1.1"
         case .rack:
             config.serverIP = "192.168.2.1"
         case .service:
@@ -224,20 +229,22 @@ final class ServerManager: ObservableObject {
         }
     }
 
+    /// Stop = shut the root daemon down completely (it also cleans NAT/pf state).
+    /// Keeping an idle daemon around would leak a root process on every restart,
+    /// because starting always launches a fresh daemon with the new config.
     func stopServer() {
         connectAttempts = 0
-        if status == .running || status == .starting {
-            sendToDaemon(.stopServer)
-        }
-        disconnectFromDaemon()
-        leases.removeAll()
-        status = .stopped
-        addLog("DHCP 服务已停止，后台进程保留到退出应用时清理")
+        shutdownDaemon()
+        addLog("DHCP 服务已停止，后台进程已退出")
     }
 
     func shutdownDaemon() {
-        sendToDaemon(.shutdownDaemon)
-        usleep(120_000)
+        if let conn = ipcConnection, let data = IPCMessage.shutdownDaemon.toJSON()?.data(using: .utf8) {
+            // Wait (briefly) for the bytes to actually leave before tearing the connection down.
+            let sent = DispatchSemaphore(value: 0)
+            conn.send(content: data, completion: .contentProcessed { _ in sent.signal() })
+            _ = sent.wait(timeout: .now() + 0.5)
+        }
         disconnectFromDaemon()
         leases.removeAll()
         status = .stopped
@@ -280,6 +287,7 @@ final class ServerManager: ObservableObject {
         let binaryPath = Bundle.main.executablePath ?? CommandLine.arguments[0]
         let leasePath = supportDirectory.appendingPathComponent("leases.json").path
         let logPath = supportDirectory.appendingPathComponent("daemon.log").path
+        let pidPath = supportDirectory.appendingPathComponent("daemon.pid").path
         let gatewayForClients = config.shareInternet ? config.serverIP : (config.provideGateway ? config.gateway : "")
         let daemonArgs = [
             binaryPath,
@@ -293,7 +301,8 @@ final class ServerManager: ObservableObject {
             "--dns", config.dns,
             "--lease-time", "\(config.leaseTime)",
             "--server-ip", config.serverIP,
-            "--lease-file", leasePath
+            "--lease-file", leasePath,
+            "--owner-uid", "\(getuid())"
         ] + (config.shareInternet ? ["--share-internet", "--internet-interface", config.internetInterface] : [])
 
         let daemonCommand = daemonArgs.map(Self.shellQuote).joined(separator: " ")
@@ -311,21 +320,36 @@ final class ServerManager: ObservableObject {
             ipCommand = "/sbin/ifconfig \(Self.shellQuote(config.interfaceName)) inet \(Self.shellQuote(config.serverIP)) netmask \(Self.shellQuote(config.subnetMask)) up"
         }
 
+        let pidFile = Self.shellQuote(pidPath)
+        let logFile = Self.shellQuote(logPath)
         return """
         set -e
         mkdir -p \(Self.shellQuote(supportDirectory.path))
+        if [ -f \(pidFile) ]; then
+          oldpid=$(/bin/cat \(pidFile) 2>/dev/null || true)
+          if [ -n "$oldpid" ] && /bin/ps -p "$oldpid" -o command= 2>/dev/null | /usr/bin/grep -q -- '--server-mode'; then
+            /bin/kill "$oldpid" >/dev/null 2>&1 || true
+            echo STALE_DAEMON:$oldpid
+          fi
+          /bin/rm -f \(pidFile)
+        fi
         \(ipCommand)
         echo READY_IP
         /bin/launchctl unload /System/Library/LaunchDaemons/bootps.plist >/dev/null 2>&1 || true
         /bin/launchctl unload /System/Library/LaunchDaemons/com.apple.bootpd.plist >/dev/null 2>&1 || true
-        for pid in $(/usr/sbin/lsof -ti :67 2>/dev/null); do /bin/kill -9 $pid >/dev/null 2>&1 || true; done
+        for pid in $(/usr/sbin/lsof -ti udp:67 2>/dev/null); do /bin/kill -9 $pid >/dev/null 2>&1 || true; done
         /bin/sleep 1
-        if /usr/sbin/lsof -ti :67 >/dev/null 2>&1; then
+        if /usr/sbin/lsof -ti udp:67 >/dev/null 2>&1; then
           echo PORT_BUSY
           exit 2
         fi
         echo PORT_READY
-        \(daemonCommand) >> \(Self.shellQuote(logPath)) 2>&1 & echo PID:$!
+        if [ -f \(logFile) ] && [ $(/usr/bin/stat -f%z \(logFile)) -gt 5242880 ]; then
+          /bin/mv -f \(logFile) \(logFile).1
+        fi
+        \(daemonCommand) >> \(logFile) 2>&1 &
+        echo $! > \(pidFile)
+        echo PID:$!
         """
     }
 
@@ -337,6 +361,8 @@ final class ServerManager: ObservableObject {
                 addLog("UDP 67 端口已可用")
             } else if line == "PORT_BUSY" {
                 addLog("UDP 67 端口仍被占用")
+            } else if line.hasPrefix("STALE_DAEMON:") {
+                addLog("已结束上次遗留的后台进程，PID \(line.dropFirst(13))")
             } else if line.hasPrefix("PID:"), let pid = Int32(line.dropFirst(4)) {
                 daemonPID = pid
                 addLog("后台 DHCP 进程已启动，PID \(pid)")
@@ -352,7 +378,7 @@ final class ServerManager: ObservableObject {
             guard let self else { return }
             if success {
                 self.connectAttempts = 0
-                self.privilegeMessage = "已连接到后台服务。下次只要后台服务还在，停止/释放租约不需要再次输入密码。"
+                self.privilegeMessage = "已连接到后台服务。停止服务和释放租约不需要再次输入密码。"
                 return
             }
             if retriesLeft > 0 {
@@ -390,7 +416,7 @@ final class ServerManager: ObservableObject {
             }
         }
         ipcConnection = conn
-        conn.start(queue: .global())
+        conn.start(queue: ipcQueue)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             if !completed {
                 completed = true
@@ -410,27 +436,30 @@ final class ServerManager: ObservableObject {
         receiveNext(conn)
     }
 
-    private func receiveNext(_ conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, _, error in
+    /// Runs on `ipcQueue`. Messages are newline-delimited JSON and may be split
+    /// across (or packed into) arbitrary chunks, so they go through a LineBuffer.
+    private func receiveNext(_ conn: NWConnection, frames: FrameState = FrameState()) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self else { return }
-            if let error {
-                DispatchQueue.main.async {
-                    self.addLog("后台连接断开：\(error.localizedDescription)")
-                    if self.status == .running { self.status = .stopped }
-                }
-                return
-            }
-            if let data, let text = String(data: data, encoding: .utf8) {
-                let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
-                for line in lines {
-                    if let msg = IPCMessage.parse(line) {
-                        DispatchQueue.main.async { self.handleIPCMessage(msg) }
+            if let data, !data.isEmpty {
+                let messages = frames.buffer.append(data).compactMap(IPCMessage.parse)
+                if !messages.isEmpty {
+                    DispatchQueue.main.async {
+                        messages.forEach(self.handleIPCMessage)
                     }
                 }
             }
-            if self.status == .running || self.status == .starting {
-                self.receiveNext(conn)
+            if error != nil || isComplete {
+                DispatchQueue.main.async {
+                    // Only report if this is still the active connection (not a deliberate stop).
+                    guard self.ipcConnection === conn else { return }
+                    self.addLog("后台连接断开" + (error.map { "：\($0.localizedDescription)" } ?? ""))
+                    self.ipcConnection = nil
+                    if self.status == .running || self.status == .starting { self.status = .stopped }
+                }
+                return
             }
+            self.receiveNext(conn, frames: frames)
         }
     }
 
@@ -447,7 +476,7 @@ final class ServerManager: ObservableObject {
             } else {
                 leases.append(lease)
             }
-            leases.sort { $0.ipAddress < $1.ipAddress }
+            leases.sort { (IPv4.parse($0.ipAddress) ?? 0) < (IPv4.parse($1.ipAddress) ?? 0) }
         case .leaseExpired(let mac), .leaseRelease(let mac):
             leases.removeAll { $0.macAddress == mac }
         case .log(let message):
@@ -546,20 +575,9 @@ final class ServerManager: ObservableObject {
         return upperCount >= lowerCount ? (upper ?? lower) : (lower ?? upper)
     }
 
-    static func ipToUInt32(_ ip: String) -> UInt32? {
-        let parts = ip.split(separator: ".").compactMap { UInt8($0) }
-        guard parts.count == 4 else { return nil }
-        return (UInt32(parts[0]) << 24) | (UInt32(parts[1]) << 16) | (UInt32(parts[2]) << 8) | UInt32(parts[3])
-    }
+    static func ipToUInt32(_ ip: String) -> UInt32? { IPv4.parse(ip) }
 
-    static func uint32ToIP(_ value: UInt32) -> String {
-        [
-            (value >> 24) & 0xff,
-            (value >> 16) & 0xff,
-            (value >> 8) & 0xff,
-            value & 0xff
-        ].map(String.init).joined(separator: ".")
-    }
+    static func uint32ToIP(_ value: UInt32) -> String { IPv4.format(value) }
 
     private static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"

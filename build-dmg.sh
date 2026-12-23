@@ -21,14 +21,13 @@ if [ ! -f "$PROJECT_DIR/icon/AppIcon.icns" ]; then
 fi
 
 echo "[1/6] Building release binary..."
-swift build -c release --arch arm64 2>/dev/null || swift build -c release --arch x86_64 2>/dev/null || swift build -c release
+# shellcheck disable=SC2086
+swift build -c release ${SWIFT_BUILD_FLAGS:-}
 
-BINARY=$(find "$BUILD_DIR" -name "$APP_NAME" -type f -perm +111 2>/dev/null | head -1)
-if [ -z "$BINARY" ]; then
-  BINARY=$(find "$BUILD_DIR" -name "$APP_NAME" -type f 2>/dev/null | head -1)
-fi
-if [ -z "$BINARY" ]; then
-  echo "ERROR: Could not find built binary."
+BIN_DIR=$(swift build -c release ${SWIFT_BUILD_FLAGS:-} --show-bin-path)
+BINARY="$BIN_DIR/$APP_NAME"
+if [ ! -x "$BINARY" ]; then
+  echo "ERROR: Could not find built release binary at $BINARY"
   exit 1
 fi
 

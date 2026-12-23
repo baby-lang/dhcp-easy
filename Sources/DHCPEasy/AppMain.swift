@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import DHCPEasyCore
 
 @main
 struct DHCPEasyApp: App {

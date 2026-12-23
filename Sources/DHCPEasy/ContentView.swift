@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import DHCPEasyCore
 
 struct ContentView: View {
     @ObservedObject var manager: ServerManager

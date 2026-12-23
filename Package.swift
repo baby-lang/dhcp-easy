@@ -5,12 +5,19 @@ let package = Package(
     name: "DHCPEasy",
     platforms: [.macOS(.v14)],
     targets: [
+        .target(
+            name: "DHCPEasyCore",
+            path: "Sources/DHCPEasyCore"
+        ),
         .executableTarget(
             name: "DHCPEasy",
-            path: "Sources/DHCPEasy",
-            resources: [
-                .copy("../../Resources/Info.plist")
-            ]
+            dependencies: ["DHCPEasyCore"],
+            path: "Sources/DHCPEasy"
+        ),
+        .testTarget(
+            name: "DHCPEasyTests",
+            dependencies: ["DHCPEasyCore"],
+            path: "Tests/DHCPEasyTests"
         ),
     ]
 )

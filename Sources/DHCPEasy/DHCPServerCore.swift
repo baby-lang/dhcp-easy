@@ -1,32 +1,45 @@
 import Foundation
 import Darwin
+import DHCPEasyCore
 
 // MARK: - DHCP Server Daemon (runs with root privileges)
-class DHCPServerDaemon {
-    private var config: ServerConfig
+//
+// Threading model: every piece of mutable daemon state is confined to `queue`
+// (a serial queue). Sockets are driven by DispatchSourceRead on that queue, so
+// there is no polling and no data race between the DHCP, timer and IPC paths.
+final class DHCPServerDaemon {
+    private let config: ServerConfig
     private let leaseStore: LeaseStore
     private let socketPath: String
+    private let ownerUID: uid_t?
     private let leaseFileURL: URL?
+
+    let queue = DispatchQueue(label: "com.dhcpeasy.daemon")
+
     private var dhcpSocket: Int32 = -1
     private var dhcpSendSocket: Int32 = -1
+    private var dhcpReadSource: DispatchSourceRead?
+
     private var ipcSocket: Int32 = -1
+    private var ipcAcceptSource: DispatchSourceRead?
     private var ipcClient: Int32 = -1
-    private var isDaemonAlive = true   // IPC accept loop runs while true
-    private var isDHCPrunning = false  // DHCP service active
+    private var ipcClientSource: DispatchSourceRead?
+    private var ipcLineBuffer = LineBuffer()
+
+    private var isDHCPrunning = false
     private var timer: DispatchSourceTimer?
     private var packetCount = 0
-    private var errorCount = 0
+    private var heartbeatTicks = 0
 
-    private func diagLog(_ msg: String) {
-        let ts = Date().timeIntervalSince1970
-        fputs("[\(ts)] \(msg)\n", stderr)
-        fflush(stderr)
-        sendIPC(.log(msg))
-    }
+    // NAT state to restore on stop
+    private static let pfAnchor = "com.apple/dhcpserver"
+    private var pfToken: String?
+    private var originalForwarding: String?
 
-    init(config: ServerConfig, socketPath: String, leaseFile: String? = nil) {
+    init(config: ServerConfig, socketPath: String, ownerUID: uid_t?, leaseFile: String? = nil) {
         self.config = config
         self.socketPath = socketPath
+        self.ownerUID = ownerUID
         self.leaseFileURL = leaseFile.map { URL(fileURLWithPath: $0) }
         self.leaseStore = LeaseStore(poolStart: config.poolStart, poolEnd: config.poolEnd)
         if let leaseFileURL {
@@ -35,9 +48,24 @@ class DHCPServerDaemon {
     }
 
     func start() {
-        setupIPCSocket()
-        startDHCPService()
+        queue.async {
+            self.setupIPCSocket()
+            self.startDHCPService()
+        }
         dispatchMain()
+    }
+
+    // MARK: - Logging
+
+    private func fileLog(_ msg: String) {
+        fputs("[\(Date().timeIntervalSince1970)] \(msg)\n", stderr)
+        fflush(stderr)
+    }
+
+    /// Log to file and forward to the GUI.
+    private func diagLog(_ msg: String) {
+        fileLog(msg)
+        sendIPC(.log(msg))
     }
 
     // MARK: - DHCP Service Start / Stop
@@ -53,106 +81,90 @@ class DHCPServerDaemon {
         }
         isDHCPrunning = true
 
-        // NAT / Internet Sharing setup (daemon runs as root — no password needed)
         setupNAT()
 
         // Lease expiration timer
-        timer = DispatchSource.makeTimerSource(queue: .global())
-        timer?.schedule(deadline: .now(), repeating: 5.0)
-        timer?.setEventHandler { [weak self] in
-            self?.checkExpiredLeases()
-        }
-        timer?.resume()
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 5, repeating: 5.0, leeway: .seconds(1))
+        t.setEventHandler { [weak self] in self?.checkExpiredLeases() }
+        t.resume()
+        timer = t
 
-        // UDP receive thread
-        let sock = dhcpSocket
-        DispatchQueue.global().async { [weak self] in
-            guard let self = self else { return }
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            var clientAddr = sockaddr_in()
-            var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            while self.isDHCPrunning && self.dhcpSocket >= 0 {
-                let n = withUnsafeMutablePointer(to: &clientAddr) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        recvfrom(sock, &buffer, buffer.count, 0, $0, &addrLen)
-                    }
-                }
-                if n > 0 {
-                    self.processDHCPData(Data(bytes: buffer, count: n))
-                } else if n == 0 {
-                    continue
-                } else {
-                    if errno == EAGAIN || errno == EWOULDBLOCK { usleep(20000); continue }
-                    if errno == EINTR { continue }
-                    if !self.isDHCPrunning { break }
-                    diagLog("UDP recv error: \(String(cString: strerror(errno)))")
-                    break
-                }
-            }
-        }
+        // Event-driven UDP receive
+        let fd = dhcpSocket
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        src.setEventHandler { [weak self] in self?.drainDHCPSocket() }
+        src.setCancelHandler { close(fd) }
+        src.resume()
+        dhcpReadSource = src
 
         sendIPC(.serverStarted)
-        // Push all active leases so the GUI is always in sync
         for lease in leaseStore.getAllLeases() {
             sendIPC(.leaseAdd(lease))
         }
         diagLog("DHCP server active on \(config.interfaceName)")
-
-        if let leaseFileURL {
-            leaseStore.savePersistedLeases(to: leaseFileURL)
-        }
+        persistLeases()
     }
 
     private func stopDHCPService() {
+        guard isDHCPrunning || dhcpSocket >= 0 else {
+            cleanupNAT(log: false)
+            return
+        }
         isDHCPrunning = false
         timer?.cancel()
         timer = nil
-        if dhcpSocket >= 0 { close(dhcpSocket); dhcpSocket = -1 }
+        // The cancel handler closes the receive socket.
+        dhcpReadSource?.cancel()
+        dhcpReadSource = nil
+        dhcpSocket = -1
         if dhcpSendSocket >= 0 { close(dhcpSendSocket); dhcpSendSocket = -1 }
 
-        // Always flush our pf anchor. This also clears stale rules from older runs.
         cleanupNAT()
         diagLog("DHCP service stopped")
     }
 
+    /// Must be called on `queue`.
     func fullShutdown() {
         stopDHCPService()
-        isDaemonAlive = false
         sendIPC(.serverStopped)
-        if ipcClient >= 0 { close(ipcClient); ipcClient = -1 }
-        if ipcSocket >= 0 { close(ipcSocket); unlink(socketPath); ipcSocket = -1 }
-        diagLog("--- DHCP Server Daemon exiting ---")
+        dropIPCClient()
+        ipcAcceptSource?.cancel()
+        ipcAcceptSource = nil
+        if ipcSocket >= 0 { unlink(socketPath); ipcSocket = -1 }
+        fileLog("--- DHCP Server Daemon exiting ---")
         exit(0)
     }
 
-    // MARK: - NAT (pf) helpers — daemon runs as root, no password needed
+    // MARK: - NAT (pf)
 
     private func cidrFor(ip: String, mask: String) -> String? {
-        let p1 = ip.split(separator: ".").compactMap { UInt8($0) }
-        let p2 = mask.split(separator: ".").compactMap { UInt8($0) }
-        guard p1.count == 4, p2.count == 4 else { return nil }
-        let ipU32 = (UInt32(p1[0]) << 24) | (UInt32(p1[1]) << 16) | (UInt32(p1[2]) << 8) | UInt32(p1[3])
-        let maskU32 = (UInt32(p2[0]) << 24) | (UInt32(p2[1]) << 16) | (UInt32(p2[2]) << 8) | UInt32(p2[3])
-        let network = ipU32 & maskU32
-        let prefix = maskU32.nonzeroBitCount
-        return "\((network >> 24) & 0xFF).\((network >> 16) & 0xFF).\((network >> 8) & 0xFF).\(network & 0xFF)/\(prefix)"
+        guard let ipU32 = IPv4.parse(ip), let maskU32 = IPv4.parse(mask) else { return nil }
+        return "\(IPv4.format(ipU32 & maskU32))/\(maskU32.nonzeroBitCount)"
     }
 
     @discardableResult
-    private func shell(_ cmd: String, _ args: String...) -> (status: Int32, output: String) {
+    private func shell(_ cmd: String, _ args: [String], input: String? = nil) -> (status: Int32, output: String) {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: cmd)
         task.arguments = args
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = pipe
+        let outPipe = Pipe()
+        task.standardOutput = outPipe
+        task.standardError = outPipe
+        let inPipe = input.map { _ in Pipe() }
+        if let inPipe { task.standardInput = inPipe }
         do {
             try task.run()
         } catch {
             return (127, error.localizedDescription)
         }
+        if let inPipe, let input {
+            inPipe.fileHandleForWriting.write(Data(input.utf8))
+            try? inPipe.fileHandleForWriting.close()
+        }
+        // Read before waiting so a chatty child can't block on a full pipe.
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         let output = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return (task.terminationStatus, output)
@@ -164,35 +176,36 @@ class DHCPServerDaemon {
 
         let pfConf = "nat on \(config.internetInterface) inet from \(subnet) to any -> (\(config.internetInterface))\n"
 
-        let pfFile = "/tmp/dhcpserver-nat.conf"
-        do {
-            try pfConf.write(toFile: pfFile, atomically: true, encoding: .utf8)
-        } catch {
-            diagLog("NAT ERROR: cannot write \(pfFile): \(error.localizedDescription)")
-            return
-        }
+        let current = shell("/usr/sbin/sysctl", ["-n", "net.inet.ip.forwarding"])
+        if current.status == 0 { originalForwarding = current.output }
 
-        let sysctl = shell("/usr/sbin/sysctl", "-w", "net.inet.ip.forwarding=1")
+        let sysctl = shell("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=1"])
         if sysctl.status != 0 {
             diagLog("NAT ERROR: enable forwarding failed: \(sysctl.output)")
             return
         }
 
-        _ = shell("/sbin/pfctl", "-a", "com.apple/dhcpserver", "-F", "all")
+        shell("/sbin/pfctl", ["-a", Self.pfAnchor, "-F", "all"])
 
-        let load = shell("/sbin/pfctl", "-a", "com.apple/dhcpserver", "-f", pfFile)
+        // Rules go through stdin — no world-writable temp file involved.
+        let load = shell("/sbin/pfctl", ["-a", Self.pfAnchor, "-f", "-"], input: pfConf)
         if load.status != 0 {
             diagLog("NAT ERROR: pf rule load failed: \(load.output)")
             return
         }
 
-        let enable = shell("/sbin/pfctl", "-e")
-        if enable.status != 0 && !enable.output.lowercased().contains("already enabled") {
+        // -E takes a reference on pf; we release it with -X on stop so pf
+        // goes back to its previous state instead of being left enabled.
+        let enable = shell("/sbin/pfctl", ["-E"])
+        if let range = enable.output.range(of: #"Token\s*:\s*(\d+)"#, options: .regularExpression) {
+            pfToken = enable.output[range].components(separatedBy: ":").last?
+                .trimmingCharacters(in: .whitespaces)
+        } else if enable.status != 0 {
             diagLog("NAT ERROR: pf enable failed: \(enable.output)")
             return
         }
 
-        let loadedNat = shell("/sbin/pfctl", "-a", "com.apple/dhcpserver", "-s", "nat")
+        let loadedNat = shell("/sbin/pfctl", ["-a", Self.pfAnchor, "-s", "nat"])
         diagLog("NAT enabled: \(subnet) via \(config.internetInterface) from \(config.interfaceName)")
         if !loadedNat.output.isEmpty {
             diagLog("NAT rule: \(loadedNat.output.replacingOccurrences(of: "\n", with: " | "))")
@@ -200,7 +213,17 @@ class DHCPServerDaemon {
     }
 
     private func cleanupNAT(log: Bool = true) {
-        _ = shell("/sbin/pfctl", "-a", "com.apple/dhcpserver", "-F", "all")
+        shell("/sbin/pfctl", ["-a", Self.pfAnchor, "-F", "all"])
+        if let token = pfToken {
+            shell("/sbin/pfctl", ["-X", token])
+            pfToken = nil
+        }
+        if let original = originalForwarding {
+            if original != "1" {
+                shell("/usr/sbin/sysctl", ["-w", "net.inet.ip.forwarding=\(original)"])
+            }
+            originalForwarding = nil
+        }
         if log {
             diagLog("NAT rules removed")
         }
@@ -221,12 +244,11 @@ class DHCPServerDaemon {
             return false
         }
 
-        var reuse: Int32 = 1
-        setsockopt(dhcpSocket, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        setsockopt(dhcpSocket, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
-
-        var broadcast: Int32 = 1
-        setsockopt(dhcpSocket, SOL_SOCKET, SO_BROADCAST, &broadcast, socklen_t(MemoryLayout<Int32>.size))
+        var on: Int32 = 1
+        let intLen = socklen_t(MemoryLayout<Int32>.size)
+        setsockopt(dhcpSocket, SOL_SOCKET, SO_REUSEADDR, &on, intLen)
+        setsockopt(dhcpSocket, SOL_SOCKET, SO_REUSEPORT, &on, intLen)
+        setsockopt(dhcpSocket, SOL_SOCKET, SO_BROADCAST, &on, intLen)
 
         var boundIface = ifaceIdx
         setsockopt(dhcpSocket, IPPROTO_IP, IP_BOUND_IF, &boundIface, socklen_t(MemoryLayout<UInt32>.size))
@@ -244,43 +266,36 @@ class DHCPServerDaemon {
                 }
             }
             if bindResult >= 0 { bindOK = true; break }
-            let err = String(cString: strerror(errno))
-            diagLog("bind() attempt \(attempt) failed: \(err)")
+            diagLog("bind() attempt \(attempt) failed: \(String(cString: strerror(errno)))")
             if attempt < 4 { usleep(500_000) }
         }
 
         guard bindOK else {
-            let err = String(cString: strerror(errno))
-            diagLog("bind() failed after 4 attempts: \(err)")
+            diagLog("bind() failed after 4 attempts")
             close(dhcpSocket); dhcpSocket = -1; return false
         }
 
         diagLog("DHCP recv socket bound to 0.0.0.0:67, iface=\(config.interfaceName)(idx=\(ifaceIdx))")
 
-        // Send socket bound to server IP
+        // Send socket bound to server IP so replies carry the right source address
         dhcpSendSocket = socket(AF_INET, SOCK_DGRAM, 0)
         if dhcpSendSocket >= 0 {
-            var bcast: Int32 = 1
-            setsockopt(dhcpSendSocket, SOL_SOCKET, SO_BROADCAST, &bcast, socklen_t(MemoryLayout<Int32>.size))
-            setsockopt(dhcpSendSocket, SOL_SOCKET, SO_REUSEADDR, &bcast, socklen_t(MemoryLayout<Int32>.size))
-
+            setsockopt(dhcpSendSocket, SOL_SOCKET, SO_BROADCAST, &on, intLen)
+            setsockopt(dhcpSendSocket, SOL_SOCKET, SO_REUSEADDR, &on, intLen)
             var sboundIface = ifaceIdx
             setsockopt(dhcpSendSocket, IPPROTO_IP, IP_BOUND_IF, &sboundIface, socklen_t(MemoryLayout<UInt32>.size))
 
-            let ipBytes = DHCPPacket.ipToBytes(config.serverIP)
-            let ipU32 = UInt32(ipBytes[0]) << 24 | UInt32(ipBytes[1]) << 16 |
-                        UInt32(ipBytes[2]) << 8 | UInt32(ipBytes[3])
             var saddr = sockaddr_in()
             saddr.sin_family = sa_family_t(AF_INET)
             saddr.sin_port = DHCPPacket.serverPort.bigEndian
-            saddr.sin_addr.s_addr = ipU32.bigEndian
+            saddr.sin_addr.s_addr = (IPv4.parse(config.serverIP) ?? 0).bigEndian
 
-            let _bind = withUnsafePointer(to: &saddr) {
+            let sendBind = withUnsafePointer(to: &saddr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                     bind(dhcpSendSocket, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
-            if _bind >= 0 {
+            if sendBind >= 0 {
                 diagLog("DHCP send socket bound to \(config.serverIP):67 (iface idx=\(ifaceIdx))")
             } else {
                 diagLog("send socket bind failed: \(String(cString: strerror(errno))) — using recv socket for send")
@@ -288,28 +303,40 @@ class DHCPServerDaemon {
             }
         }
 
-        var flags = fcntl(dhcpSocket, F_GETFL, 0)
-        flags |= O_NONBLOCK
-        _ = fcntl(dhcpSocket, F_SETFL, flags)
-
+        let flags = fcntl(dhcpSocket, F_GETFL, 0)
+        _ = fcntl(dhcpSocket, F_SETFL, flags | O_NONBLOCK)
         return true
+    }
+
+    private func drainDHCPSocket() {
+        guard dhcpSocket >= 0 else { return }
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = recv(dhcpSocket, &buffer, buffer.count, 0)
+            if n > 0 {
+                processDHCPData(Data(buffer[0..<n]))
+                continue
+            }
+            if n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
+                diagLog("UDP recv error: \(String(cString: strerror(errno)))")
+            }
+            break
+        }
     }
 
     // MARK: - DHCP Packet Handling
 
     private func processDHCPData(_ data: Data) {
         guard let packet = DHCPPacket.parse(from: data) else {
-            diagLog("Bad DHCP packet (\(data.count) bytes)")
+            fileLog("Bad DHCP packet (\(data.count) bytes)")
             return
         }
-
-        guard let msgType = packet.dhcpMessageType else { return }
+        guard packet.op == 1, let msgType = packet.dhcpMessageType else { return }
         let mac = packet.macString
         packetCount += 1
 
-        let typeName = [1: "DISCOVER", 2: "OFFER", 3: "REQUEST", 5: "ACK", 6: "NAK", 7: "RELEASE"][msgType] ?? "UNKNOWN"
-        diagLog("[pkt #\(packetCount)] DHCP\(typeName) from \(mac)")
-        fflush(stderr)
+        let typeName = [1: "DISCOVER", 2: "OFFER", 3: "REQUEST", 4: "DECLINE", 5: "ACK", 6: "NAK", 7: "RELEASE", 8: "INFORM"][msgType] ?? "UNKNOWN"
+        fileLog("[pkt #\(packetCount)] DHCP\(typeName) from \(mac)")
 
         switch msgType {
         case 1: handleDiscover(packet: packet, mac: mac)
@@ -317,6 +344,31 @@ class DHCPServerDaemon {
         case 7: handleRelease(mac: mac)
         default: break
         }
+    }
+
+    /// Build an OFFER/ACK carrying our configured options.
+    private func makeReply(to packet: DHCPPacket, type: UInt8, assignedIP: String) -> DHCPPacket {
+        var response = DHCPPacket()
+        response.op = 2
+        response.xid = packet.xid
+        response.flags = packet.flags
+        response.yiaddr = DHCPPacket.ipToBytes(assignedIP)
+        response.siaddr = DHCPPacket.ipToBytes(config.serverIP)
+        response.chaddr = packet.chaddr
+        response.giaddr = packet.giaddr
+
+        let lease = UInt32(clamping: max(config.leaseTime, 60))
+        response.options.append((53, [type]))
+        response.appendIPOption(1, config.subnetMask)
+        if !config.gateway.isEmpty {
+            response.appendIPOption(3, config.gateway)
+        }
+        response.appendIPOption(6, config.dns)
+        response.options.append((51, DHCPPacket.uint32Bytes(lease)))
+        response.options.append((58, DHCPPacket.uint32Bytes(lease / 2)))       // T1 renewal
+        response.options.append((59, DHCPPacket.uint32Bytes(lease / 8 * 7)))   // T2 rebinding
+        response.appendIPOption(54, config.serverIP)
+        return response
     }
 
     private func handleDiscover(packet: DHCPPacket, mac: String) {
@@ -330,26 +382,7 @@ class DHCPServerDaemon {
             return
         }
 
-        var response = DHCPPacket()
-        response.op = 2
-        response.xid = packet.xid
-        response.flags = packet.flags
-        response.ciaddr = [0, 0, 0, 0]
-        response.yiaddr = DHCPPacket.ipToBytes(offeredIP)
-        response.siaddr = DHCPPacket.ipToBytes(config.serverIP)
-        response.chaddr = packet.chaddr
-        response.giaddr = packet.giaddr
-
-        response.options.append((53, [2]))
-        response.options.append((1, DHCPPacket.ipToBytes(config.subnetMask)))
-        if !config.gateway.isEmpty {
-            response.options.append((3, DHCPPacket.ipToBytes(config.gateway)))
-        }
-        response.options.append((6, DHCPPacket.ipToBytes(config.dns)))
-        response.options.append((51, leaseTimeBytes))
-        response.options.append((54, DHCPPacket.ipToBytes(config.serverIP)))
-
-        sendDHCPResponse(response)
+        sendDHCPResponse(makeReply(to: packet, type: 2, assignedIP: offeredIP))
         diagLog("DHCPOFFER \(offeredIP) to \(mac)")
 
         if let lease = leaseStore.getLease(for: mac) {
@@ -360,13 +393,7 @@ class DHCPServerDaemon {
 
     private func handleRequest(packet: DHCPPacket, mac: String) {
         let hostname = packet.hostname ?? "unknown"
-
-        let requestedIP: String
-        if let ip = packet.requestedIP {
-            requestedIP = ip
-        } else {
-            requestedIP = DHCPPacket.bytesToIP(packet.ciaddr)
-        }
+        let requestedIP = packet.requestedIP ?? DHCPPacket.bytesToIP(packet.ciaddr)
 
         diagLog("DHCPREQUEST for \(requestedIP) from \(mac)")
 
@@ -401,25 +428,11 @@ class DHCPServerDaemon {
             return
         }
 
-        var response = DHCPPacket()
-        response.op = 2
-        response.xid = packet.xid
-        response.flags = packet.flags
-        response.ciaddr = [0, 0, 0, 0]
-        response.yiaddr = DHCPPacket.ipToBytes(assignedIP)
-        response.siaddr = DHCPPacket.ipToBytes(config.serverIP)
-        response.chaddr = packet.chaddr
-        response.giaddr = packet.giaddr
-
-        response.options.append((53, [5]))
-        response.options.append((1, DHCPPacket.ipToBytes(config.subnetMask)))
-        if !config.gateway.isEmpty {
-            response.options.append((3, DHCPPacket.ipToBytes(config.gateway)))
+        var response = makeReply(to: packet, type: 5, assignedIP: assignedIP)
+        // RENEWING/REBINDING clients already own ciaddr: echo it so the ACK is unicast.
+        if packet.requestedIP == nil, packet.ciaddr != [0, 0, 0, 0] {
+            response.ciaddr = packet.ciaddr
         }
-        response.options.append((6, DHCPPacket.ipToBytes(config.dns)))
-        response.options.append((51, leaseTimeBytes))
-        response.options.append((54, DHCPPacket.ipToBytes(config.serverIP)))
-
         sendDHCPResponse(response)
         diagLog("DHCPACK \(assignedIP) to \(mac)")
 
@@ -437,7 +450,7 @@ class DHCPServerDaemon {
         nak.chaddr = packet.chaddr
         nak.giaddr = packet.giaddr
         nak.options.append((53, [6]))
-        nak.options.append((54, DHCPPacket.ipToBytes(config.serverIP)))
+        nak.appendIPOption(54, config.serverIP)
         sendDHCPResponse(nak)
         diagLog("DHCPNAK to \(packet.macString) - \(reason)")
     }
@@ -455,14 +468,11 @@ class DHCPServerDaemon {
         destAddr.sin_family = sa_family_t(AF_INET)
         destAddr.sin_port = DHCPPacket.clientPort.bigEndian
 
-        let ciaddr = packet.ciaddr
-        let giaddr = packet.giaddr
-        let isUnicast = (ciaddr[0] != 0 || ciaddr[1] != 0 || ciaddr[2] != 0 || ciaddr[3] != 0) &&
-                        (giaddr[0] == 0 && giaddr[1] == 0 && giaddr[2] == 0 && giaddr[3] == 0)
-
+        let isUnicast = packet.ciaddr != [0, 0, 0, 0] && packet.giaddr == [0, 0, 0, 0]
         if isUnicast {
-            destAddr.sin_addr.s_addr = (UInt32(ciaddr[0]) << 24 | UInt32(ciaddr[1]) << 16 |
-                                        UInt32(ciaddr[2]) << 8 | UInt32(ciaddr[3])).bigEndian
+            let c = packet.ciaddr
+            destAddr.sin_addr.s_addr = (UInt32(c[0]) << 24 | UInt32(c[1]) << 16 |
+                                        UInt32(c[2]) << 8 | UInt32(c[3])).bigEndian
         } else {
             destAddr.sin_addr.s_addr = UInt32(0xFFFFFFFF).bigEndian
         }
@@ -476,17 +486,9 @@ class DHCPServerDaemon {
                 }
             }
         }
-
         if sent < 0 {
             diagLog("sendto() failed: \(String(cString: strerror(errno)))")
         }
-        fflush(stderr)
-    }
-
-    private var leaseTimeBytes: [UInt8] {
-        let t = UInt32(config.leaseTime).bigEndian
-        return [UInt8((t >> 24) & 0xFF), UInt8((t >> 16) & 0xFF),
-                UInt8((t >> 8) & 0xFF), UInt8(t & 0xFF)]
     }
 
     private func checkExpiredLeases() {
@@ -497,7 +499,12 @@ class DHCPServerDaemon {
             diagLog("Lease expired: \(lease.ipAddress) (\(lease.macAddress))")
         }
         if !expired.isEmpty { persistLeases() }
-        diagLog("alive [pkts:\(packetCount) errs:\(errorCount) leases:\(leaseStore.getAllLeases().count)]")
+
+        // Heartbeat goes to the log file only (once a minute) so it doesn't flood the GUI log.
+        heartbeatTicks += 1
+        if heartbeatTicks % 12 == 0 {
+            fileLog("alive [pkts:\(packetCount) leases:\(leaseStore.getAllLeases().count)]")
+        }
     }
 
     // MARK: - IPC Socket
@@ -509,66 +516,100 @@ class DHCPServerDaemon {
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
-        socketPath.withCString { _ = strcpy(&addr.sun_path.0, $0) }
+        let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+        guard socketPath.utf8.count < capacity else {
+            fileLog("IPC socket path too long (\(socketPath.utf8.count) >= \(capacity) bytes)")
+            close(ipcSocket); ipcSocket = -1; return
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path) {
+            $0.withMemoryRebound(to: CChar.self, capacity: capacity) { dst in
+                _ = strlcpy(dst, socketPath, capacity)
+            }
+        }
 
-        let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
         let bindResult = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(ipcSocket, $0, addrLen)
+                bind(ipcSocket, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
         guard bindResult >= 0 else {
+            fileLog("IPC bind failed: \(String(cString: strerror(errno)))")
             close(ipcSocket); ipcSocket = -1; return
         }
 
-        socketPath.withCString { _ = chmod($0, 0o666) }
-        listen(ipcSocket, 1)
+        // Only the GUI user may talk to this root daemon.
+        if let ownerUID {
+            _ = chown(socketPath, ownerUID, gid_t(bitPattern: -1))
+            _ = chmod(socketPath, 0o600)
+        } else {
+            _ = chmod(socketPath, 0o666)
+        }
+        listen(ipcSocket, 4)
 
-        // Continuous accept loop — survives GUI disconnect/reconnect
-        DispatchQueue.global().async { [weak self] in
-            guard let self = self else { return }
-            while self.isDaemonAlive {
-                self.ipcClient = accept(self.ipcSocket, nil, nil)
-                guard self.ipcClient >= 0 else {
-                    if self.isDaemonAlive { usleep(500_000) }
-                    continue
-                }
-                var cflags = fcntl(self.ipcClient, F_GETFL, 0)
-                cflags |= O_NONBLOCK
-                _ = fcntl(self.ipcClient, F_SETFL, cflags)
+        let flags = fcntl(ipcSocket, F_GETFL, 0)
+        _ = fcntl(ipcSocket, F_SETFL, flags | O_NONBLOCK)
 
-                // Push full state to GUI on connect
-                if self.isDHCPrunning {
-                    self.sendIPC(.serverStarted)
-                    for lease in self.leaseStore.getAllLeases() {
-                        self.sendIPC(.leaseAdd(lease))
-                    }
-                }
-                self.diagLog("status [pkts:\(self.packetCount) leases:\(self.leaseStore.getAllLeases().count) dhcp:\(self.isDHCPrunning)]")
+        let fd = ipcSocket
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        src.setEventHandler { [weak self] in self?.acceptIPCClient() }
+        src.setCancelHandler { close(fd) }
+        src.resume()
+        ipcAcceptSource = src
+    }
 
-                // Read control messages
-                var buf = [UInt8](repeating: 0, count: 1024)
-                while self.isDaemonAlive && self.ipcClient >= 0 {
-                    let n = read(self.ipcClient, &buf, buf.count)
-                    if n > 0 {
-                        let data = Data(bytes: buf, count: n)
-                        if let line = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                           let msg = IPCMessage.parse(line) {
-                            self.handleIPCMessage(msg)
-                        }
-                    } else if n == 0 {
-                        break // client disconnected, back to accept
-                    } else if errno != EAGAIN {
-                        break
-                    }
-                    usleep(100_000)
-                }
-                if self.ipcClient >= 0 {
-                    close(self.ipcClient)
-                    self.ipcClient = -1
-                }
+    private func acceptIPCClient() {
+        let fd = accept(ipcSocket, nil, nil)
+        guard fd >= 0 else { return }
+
+        // Single GUI at a time — the newest connection wins.
+        dropIPCClient()
+
+        // Blocking writes with a timeout; reads are driven by the dispatch source.
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        ipcClient = fd
+        ipcLineBuffer = LineBuffer()
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        src.setEventHandler { [weak self] in self?.readIPCClient() }
+        src.setCancelHandler { close(fd) }
+        src.resume()
+        ipcClientSource = src
+
+        // Push full state to GUI on connect
+        if isDHCPrunning {
+            sendIPC(.serverStarted)
+            for lease in leaseStore.getAllLeases() {
+                sendIPC(.leaseAdd(lease))
             }
         }
+        fileLog("GUI connected [pkts:\(packetCount) leases:\(leaseStore.getAllLeases().count) dhcp:\(isDHCPrunning)]")
+    }
+
+    private func readIPCClient() {
+        guard ipcClient >= 0 else { return }
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let n = read(ipcClient, &buf, buf.count)
+        if n > 0 {
+            for line in ipcLineBuffer.append(Data(buf[0..<n])) {
+                if let msg = IPCMessage.parse(line) {
+                    handleIPCMessage(msg)
+                }
+            }
+        } else if n == 0 || (errno != EAGAIN && errno != EINTR) {
+            fileLog("GUI disconnected")
+            dropIPCClient()
+        }
+    }
+
+    private func dropIPCClient() {
+        ipcClientSource?.cancel()   // cancel handler closes the fd
+        ipcClientSource = nil
+        ipcClient = -1
     }
 
     private func handleIPCMessage(_ msg: IPCMessage) {
@@ -588,10 +629,19 @@ class DHCPServerDaemon {
     }
 
     private func sendIPC(_ msg: IPCMessage) {
-        guard let json = msg.toJSON(), let data = json.data(using: .utf8) else { return }
-        if ipcClient >= 0 {
-            _ = data.withUnsafeBytes { ptr in
-                write(ipcClient, ptr.baseAddress, data.count)
+        guard ipcClient >= 0, let json = msg.toJSON() else { return }
+        let bytes = Array(json.utf8)
+        var offset = 0
+        while offset < bytes.count {
+            let n = bytes[offset...].withUnsafeBytes { write(ipcClient, $0.baseAddress, $0.count) }
+            if n > 0 {
+                offset += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                fileLog("IPC write failed: \(String(cString: strerror(errno))) — dropping GUI connection")
+                dropIPCClient()
+                return
             }
         }
     }
@@ -607,12 +657,12 @@ class DHCPServerDaemon {
 private var gSignalSources: [DispatchSourceSignal] = []
 
 private func installSignalHandlers(for daemon: DHCPServerDaemon) {
-    for sig in [SIGTERM, SIGINT, SIGQUIT] {
+    // Writing to a socket whose peer went away must not kill the daemon.
+    signal(SIGPIPE, SIG_IGN)
+    for sig in [SIGTERM, SIGINT, SIGQUIT, SIGHUP] {
         signal(sig, SIG_IGN)
-        let source = DispatchSource.makeSignalSource(signal: sig, queue: .global())
-        source.setEventHandler {
-            daemon.fullShutdown()
-        }
+        let source = DispatchSource.makeSignalSource(signal: sig, queue: daemon.queue)
+        source.setEventHandler { daemon.fullShutdown() }
         source.resume()
         gSignalSources.append(source)
     }
@@ -622,36 +672,35 @@ func runDaemonMode(args: [String]) {
     var config = ServerConfig()
     var socketPath = "/tmp/dhcpserver.sock"
     var leaseFile: String?
+    var ownerUID: uid_t?
 
     var i = 0
     while i < args.count {
+        let next: String? = i + 1 < args.count ? args[i + 1] : nil
         switch args[i] {
-        case "--socket": if i+1 < args.count { socketPath = args[i+1]; i += 1 }
-        case "--interface": if i+1 < args.count { config.interfaceName = args[i+1]; i += 1 }
-        case "--pool-start": if i+1 < args.count { config.poolStart = args[i+1]; i += 1 }
-        case "--pool-end": if i+1 < args.count { config.poolEnd = args[i+1]; i += 1 }
-        case "--subnet": if i+1 < args.count { config.subnetMask = args[i+1]; i += 1 }
-        case "--gateway": if i+1 < args.count { config.gateway = args[i+1]; i += 1 }
-        case "--dns": if i+1 < args.count { config.dns = args[i+1]; i += 1 }
-        case "--lease-time": if i+1 < args.count { config.leaseTime = Int(args[i+1]) ?? 3600; i += 1 }
-        case "--server-ip": if i+1 < args.count { config.serverIP = args[i+1]; i += 1 }
+        case "--socket": if let next { socketPath = next; i += 1 }
+        case "--interface": if let next { config.interfaceName = next; i += 1 }
+        case "--pool-start": if let next { config.poolStart = next; i += 1 }
+        case "--pool-end": if let next { config.poolEnd = next; i += 1 }
+        case "--subnet": if let next { config.subnetMask = next; i += 1 }
+        case "--gateway": if let next { config.gateway = next; i += 1 }
+        case "--dns": if let next { config.dns = next; i += 1 }
+        case "--lease-time": if let next { config.leaseTime = Int(next) ?? 3600; i += 1 }
+        case "--server-ip": if let next { config.serverIP = next; i += 1 }
         case "--share-internet": config.shareInternet = true
-        case "--internet-interface": if i+1 < args.count { config.internetInterface = args[i+1]; i += 1 }
-        case "--lease-file": if i+1 < args.count { leaseFile = args[i+1]; i += 1 }
+        case "--internet-interface": if let next { config.internetInterface = next; i += 1 }
+        case "--lease-file": if let next { leaseFile = next; i += 1 }
+        case "--owner-uid": if let next { ownerUID = uid_t(next); i += 1 }
         default: break
         }
         i += 1
     }
 
-    unlink(socketPath)
-
-    let logPath = "/tmp/dhcpserver.log"
-    freopen(logPath, "a", stderr)
+    // stdout/stderr are redirected to daemon.log by the launching shell script.
     fputs("--- DHCP Server Daemon starting (pid \(getpid())) ---\n", stderr)
     fflush(stderr)
 
-    let daemon = DHCPServerDaemon(config: config, socketPath: socketPath, leaseFile: leaseFile)
+    let daemon = DHCPServerDaemon(config: config, socketPath: socketPath, ownerUID: ownerUID, leaseFile: leaseFile)
     installSignalHandlers(for: daemon)
-
     daemon.start()
 }
